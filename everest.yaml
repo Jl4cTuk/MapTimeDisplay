@@ -1,0 +1,6 @@
+- Name: MapTimeDisplay
+  Version: 0.2.0
+  DLL: bin/MapTimeDisplay.dll
+  Dependencies:
+    - Name: EverestCore
+      Version: 1.4673.0
