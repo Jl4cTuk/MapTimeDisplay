@@ -8,6 +8,7 @@ What it does:
 - adds a new time row to chapter cards
 - shows accumulated playtime for the selected side
 - supports normal overworld cards and lobby cards used by collab mods
+- hides the time on collab lobby maps (CollabUtils2), where it only counts time spent in the hub
 
 GameBanana page:
 

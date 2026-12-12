@@ -7,6 +7,7 @@ using Mono.Cecil;
 using Mono.Cecil.Cil;
 using Monocle;
 using MonoMod.Cil;
+using MonoMod.ModInterop;
 using MonoMod.RuntimeDetour;
 using MonoMod.Utils;
 
@@ -25,7 +26,8 @@ public class MapTimeDisplayModule : EverestModule {
     private Hook? collabUtilsHook;
     private Hook? collabUtilsChapterPanelHeightHook;
     private ILHook? swapRoutineHook;
-    private readonly System.Collections.Generic.Dictionary<OuiChapterPanel, ChapterPanelState> panelStates = new();
+    // Weak keys: CollabUtils2 builds a new overworld (and chapter panel) every time a lobby map is opened.
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<OuiChapterPanel, ChapterPanelState> panelStates = new();
     private bool hasDashCountModCompatibility;
     private Type? dashCounterType;
     private Type? jumpCounterType;
@@ -45,6 +47,11 @@ public class MapTimeDisplayModule : EverestModule {
         HookSwapRoutine();
 
         HookCollabUtils();
+    }
+
+    public override void Initialize() {
+        base.Initialize();
+        typeof(CollabUtilsLobbyHelper).ModInterop();
     }
 
     public override void Unload() {
@@ -144,7 +151,7 @@ public class MapTimeDisplayModule : EverestModule {
         counter.CanWiggle = false;
         counter.Visible = false;
         ChapterPanelState state = new(self, counter);
-        panelStates[self] = state;
+        panelStates.AddOrUpdate(self, state);
         RegisterVanillaAndTimeRows(self, state);
     }
 
@@ -175,8 +182,18 @@ public class MapTimeDisplayModule : EverestModule {
         ChapterPanelState state = GetState(panel);
         FieldInfo heightField = typeof(OuiChapterPanel).GetField("height", BindingFlags.NonPublic | BindingFlags.Instance)!;
         float currentHeight = (float) heightField.GetValue(panel)!;
+        bool wantsBonus = IsCollabUtilsInGameOverworldOpen() && panel.selectingMode && Settings.Enabled;
 
-        if (!IsCollabUtilsInGameOverworldOpen() || !panel.selectingMode || !Settings.Enabled) {
+        // SwapRoutine writes height itself on every frame of the transition (lerp towards a toHeight that already
+        // includes our bonus), and flips selectingMode halfway. Adding or removing the bonus here on that frame made
+        // the card jump by the bonus for exactly one frame. While it resizes, the coroutine owns height: only keep
+        // the bookkeeping in step, so the frame after the transition sees a consistent value.
+        if (panel.resizing) {
+            state.AppliedLobbyHeightBonus = wantsBonus ? GetRequiredHeightBonus(panel) : 0f;
+            return;
+        }
+
+        if (!wantsBonus) {
             if (state.AppliedLobbyHeightBonus != 0f) {
                 heightField.SetValue(panel, currentHeight - state.AppliedLobbyHeightBonus);
                 state.AppliedLobbyHeightBonus = 0f;
@@ -210,10 +227,9 @@ public class MapTimeDisplayModule : EverestModule {
             return;
         }
 
-        AreaData areaData = AreaData.Get(self.Area);
         AreaModeStats displayedMode = self.DisplayedStats.Modes[(int) self.Area.Mode];
 
-        state.Counter.Visible = displayedMode.TimePlayed > 0 && !areaData.Interlude_Safe;
+        state.Counter.Visible = ShouldShowTime(self, displayedMode.TimePlayed);
         state.Counter.TimePlayed = displayedMode.TimePlayed;
 
         RefreshTrackedExternalRows(self, state);
@@ -236,13 +252,22 @@ public class MapTimeDisplayModule : EverestModule {
             yield break;
         }
 
-        AreaData areaData = AreaData.Get(self.Area);
-        state.Counter.Visible = newModeStats.TimePlayed > 0 && !areaData.Interlude_Safe;
+        state.Counter.Visible = ShouldShowTime(self, newModeStats.TimePlayed);
         state.Counter.TimePlayed = newModeStats.TimePlayed;
         RefreshTrackedExternalRows(self, state);
         if (state.Counter.Visible) {
             state.Counter.Wiggle();
         }
+    }
+
+    private static bool ShouldShowTime(OuiChapterPanel panel, long timePlayed) {
+        if (timePlayed <= 0 || AreaData.Get(panel.Area).Interlude_Safe) {
+            return false;
+        }
+
+        // Collab lobby maps (e.g. "Expert Lobby" picked from the collab's chapter select) only
+        // accumulate time spent walking around the hub, so it is noise next to real maps.
+        return !(CollabUtilsLobbyHelper.IsCollabLobby?.Invoke(panel.Area.SID) ?? false);
     }
 
     private void ILOuiChapterPanelSetStatsPosition(ILContext il) {
@@ -576,7 +601,7 @@ public class MapTimeDisplayModule : EverestModule {
         counter.CanWiggle = false;
         counter.Visible = false;
         state = new ChapterPanelState(panel, counter);
-        panelStates[panel] = state;
+        panelStates.AddOrUpdate(panel, state);
         RegisterVanillaAndTimeRows(panel, state);
         return state;
     }
